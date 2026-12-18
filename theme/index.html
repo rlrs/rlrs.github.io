@@ -4,46 +4,48 @@
 <ul class='list'>
   {% for u in upcoming %}
   <li>
-    <span class='row{{ ' has-plate' if site.sky }}'>
-      {% if site.sky %}<span class='plate' data-seed='{{ u.title }}' data-developing aria-hidden='true'></span>{% endif %}
+    <span class='row'>
       <span class='title'>{{ u.title | no_orphan }}</span>
       <span class='soon'>Soon</span>
     </span>
+    {% if u.summary %}<span class='sub'>{{ u.summary }}</span>{% endif %}
   </li>
   {% endfor %}
   {% for p in items %}
   <li>
-    <a href='{{ p.url }}' class='row{{ ' has-plate' if site.sky }}'>
-      {% if site.sky %}<span class='plate' data-seed='{{ p.meta.title }}' aria-hidden='true'></span>{% endif %}
-      <span class='title'>{{ p.meta.title | no_orphan }}</span>
-      <time datetime='{{ p.date }}'>{{ p.date.strftime('%b %Y') }}</time>
+    <a href='{{ p.url }}'>
+      <span class='row'>
+        <span class='title'>{{ p.meta.title | no_orphan }}</span>
+        <time datetime='{{ p.date }}'>{{ p.date.strftime('%b %Y') }}</time>
+      </span>
+      {% if p.meta.summary %}<span class='sub'>{{ p.meta.summary }}</span>{% endif %}
     </a>
   </li>
   {% endfor %}
 </ul>
 {% endmacro %}
 
-
 {% block content %}
-{% if site.sky %}
-<script>document.documentElement.classList.add('js')</script>
-<figure class='sky' role='img' aria-label='The sky over the Øresund right now, drawn in dots'{% if site.sky.slider %} data-slider{% endif %}>
-  <div class='sky-view'></div>
-</figure>
-{% endif %}
 <div class='index'>
   <section>
-    <h2 class='label'>Writing</h2>
+    <h2 class='section-label'>Writing</h2>
     {{ post_list(posts, upcoming=site.upcoming or []) }}
   </section>
-  <div class='index-side'>
-    {% if site.projects %}
-    <p>Projects: {% for pr in site.projects %}<a href='{{ pr.url }}'>{{ pr.title }}</a>{% if pr.description %}, {{ pr.description[:1] | lower }}{{ pr.description[1:] }}{% endif %}{{ '; ' if not loop.last else '.' }}{% endfor %}</p>
-    {% endif %}
-    {% if site.elsewhere %}
-    <p>Elsewhere: {% for it in site.elsewhere %}<a href='{{ it.url }}'>{{ it.title }}</a>{{ ', ' if not loop.last else '.' }}{% endfor %} <a href='/feed.xml'>RSS</a>.</p>
-    {% endif %}
-  </div>
+
+  {% if site.projects %}
+  <section class='projects'>
+    <h2 class='section-label'>Projects</h2>
+    <ul class='list'>
+      {% for pr in site.projects %}
+      <li>
+        <a href='{{ pr.url }}'>
+          <span class='row'><span class='title'>{{ pr.title }}</span></span>
+          {% if pr.description %}<span class='sub'>{{ pr.description }}</span>{% endif %}
+        </a>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
 </div>
-{% if site.sky %}<script src='/static/sky.js' defer></script>{% endif %}
 {% endblock %}
