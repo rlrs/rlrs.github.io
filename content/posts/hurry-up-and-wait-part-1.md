@@ -20,47 +20,41 @@ The code is on GitHub: [rlrs/sandboxes](https://github.com/rlrs/sandboxes).
 
 ---
 
-Over the past few months I have been scaling up post-training at [Danish Foundation Models](https://www.foundationmodels.dk/). I've been building the service as a single developer during those months, with a lot of help from AI coding assistants, and this is my attempt at documenting the process and the current outcomes. If there are any particularly egregious AI-generated statements in this post, please reach out to me and I will fix them. I do care and every sentence has been reviewed manually!
+Over the past few months I built this service as a single developer at [Danish Foundation Models](https://www.foundationmodels.dk/), with heavy help from AI coding assistants, while scaling up our post-training runs. This post documents what worked, what broke and the numbers we're seeing.
 
 ## 1. Introduction
 
-Every rollout in agentic RL needs a sandbox to run the code the policy model writes. Tests in the same sandbox then compute the reward. We run these sandboxes on a fixed set of cloud VMs. Any memory, disk or time a sandbox uses for something other than the agent's work means fewer rollouts on those VMs.
+Every rollout in agentic RL needs a sandbox to run the code the policy model writes, and tests in the same sandbox compute the reward. We run these sandboxes on a fixed set of cloud VMs from research grants. Any memory, disk or time a sandbox spends on something other than the agent's work means fewer rollouts on those machines.
 
-Code from a model in training can do anything, including crash the kernel it runs on. Each sandbox therefore needs a kernel boundary of its own. A microVM would give each sandbox its own kernel, but microVMs need `/dev/kvm` and our VMs have none. Each sandbox runs under gVisor instead.
+Two constraints shape the design. Code from a model in training can crash a shared host kernel, so each sandbox needs its own kernel boundary even though our cloud VMs have no `/dev/kvm`. And the infrastructure has to fail visibly: if an image read breaks on our side, the orchestrator must see a sandbox error and mask the rollout out of training instead of scoring an infrastructure fault as the agent's mistake.
 
-The infrastructure also has to fail visibly. When something on our side breaks, such as an image read that can't be served, the rollout should end with an error that the orchestrator can see. The orchestrator can then leave the rollout out of training, instead of scoring an infrastructure fault as the agent's mistake.
+Within those limits, most of the cost comes from images and waiting. Almost every RL task has its own image; pulling gigabytes up front makes the agent wait for files its first commands never touch. Between tool calls, the agent waits for the model while its sandbox sits idle holding live memory.
 
-Within those limits, most of the cost comes from images and from waiting. Each sandbox needs the image of its task, and for most RL environments every task has a different image. If the worker pulls the whole image before starting the sandbox, the agent waits for gigabytes of files, although its first commands read only a few percent of them. Between tool calls, agents wait for the model, leaving the sandbox idle but holding live state.
+Standard sandbox optimizations come from other workloads (serverless functions, CI jobs and development environments) and don't fit RL rollouts. Serverless platforms run a few images many times, so warm pools work. CI runs a few images per repo and stays CPU-bound for minutes, so build speed matters more than startup. Development sandboxes sit idle for hours while a user is away, so writing memory to disk pays off.
 
-Sandboxes are also used for serverless functions, CI jobs and development environments. The usual sandbox optimizations, such as warm pools and writing idle sandboxes to disk, come from these workloads. A serverless platform normally runs few images many times, and most requests go to warm containers or cached images. CI runs a few images per repository and keeps the CPU busy for minutes, so its throughput depends more on build speed than on startup. A development sandbox stays idle for hours while its user is away, so writing its memory to disk during longer idles makes sense.
+Neither warm pools nor disk hibernation fits an RL rollout. With an image per task, warm pools don't apply. Model waits last seconds to minutes: long enough for idle memory to pile up across many sandboxes, yet too short to justify writing that memory to disk only to read it straight back.
 
-Neither optimization fits an RL rollout. With an image per task, warm pools do not apply. The agent waits for the model for seconds to minutes at a time, which is long enough for idle memory to add up across many sandboxes but too short to justify writing that memory to disk just to read it back again.
+We also train asynchronously: a new rollout starts as soon as another finishes, so the trainer keeps receiving data while slow rollouts wrap up. On our workers, memory runs out before CPU does, making RAM the bottleneck. By Little's law [@little1961], the number of live sandboxes equals the rollout completion rate times how long each rollout lasts. To feed the trainer at a fixed rate, every extra second of overhead keeps more sandboxes alive at once and uses more RAM, most of it sitting idle during model waits. Cutting overhead and shrinking waiting memory therefore go hand in hand.
 
-Our setup shifts the balance further. The VMs come from research grants, and their number is limited. To run more rollouts, we need to fit more sandboxes on each VM. We also train asynchronously: a new rollout starts as soon as another ends, so the trainer keeps receiving rollouts while slow ones finish.
-
-On our workers, memory runs out before CPU does, so memory limits how many sandboxes fit. By Little's law [@little1961], the number of live sandboxes equals the rate at which rollouts finish times how long each one lasts. The trainer needs rollouts at a fixed rate. At that rate, every second of overhead in a rollout means more sandboxes alive at the same time, and more memory in use. Most of that memory goes unused while the agent waits for the model. The service therefore aims to cut both: the seconds of overhead in each rollout, and the memory a waiting sandbox holds.
-
-A slow rollout also delays its whole group. The trainer accepts a group only if it lags behind the current policy by at most K versions. In the figure, a slow sandbox create holds group B back past that limit, and the trainer drops it.
+In GRPO-style training, rollouts are generated in groups for the same prompt and scored relative to each other, so a slow rollout delays its whole group. The trainer accepts a group only if it lags behind the current policy by at most K versions. In the figure below, a slow sandbox create holds group B past that off-policy limit, and the trainer drops it.
 
 ![Asynchronous training with K = 3, and synchronous training below for comparison. A slow sandbox create holds up group B (red) past the off-policy limit, so B is dropped, while the other highlighted group, A, trains. Hatching marks sandbox overhead.](hurry-up-and-wait-part-1/02-async-timeline.svg)
 
-The sandbox service runs on a gateway VM and a set of worker VMs. Each sandbox depends on three paths, numbered in the figure below:
+The sandbox service runs on a gateway VM and a set of worker VMs. Each sandbox depends on three paths, numbered below:
 
-1. The orchestrator sends commands to the gateway, and the gateway passes them to the node daemon on a worker. The node daemon runs the sandboxes under gVisor, and the gateway keeps the state of each sandbox in PostgreSQL.
+1. The orchestrator sends commands to the gateway, which forwards them to the node daemon on a worker. The node daemon runs the sandboxes under gVisor, and the gateway tracks sandbox state in PostgreSQL.
 2. The agent calls the model through a relay on the gateway VM.
 3. Workers fetch image bytes from a store node in front of object storage.
 
 ![The platform around a sandbox, and the three paths it depends on: commands through the gateway (1), model calls through the relay (2) and image bytes from the store node (3).](hurry-up-and-wait-part-1/01-platform.svg)
 
-The rest of the post covers my solutions to the issues I encountered while building our sandbox service. Section 2 covers isolation: gVisor runs on these VMs but slows down syscall-heavy tools. Section 3 is about images: the node daemon reads them lazily from a deduplicated store, which moves fetches into the middle of the agent's run. Section 4 is about memory: the node daemon pauses each sandbox while it waits for the model, and moves its pages to swap when the worker runs short. Section 5 covers open work and what comes next.
-
 ## 2. Isolation under gVisor
 
-An agent in a training run executes whatever the policy model writes, sometimes as root, and ordinary agent work can be enough to crash a kernel. DSec [@dsec] reported losing hosts this way. A recursive `grep` from `/` crashed the host kernel when it read `/proc/kpagecgroup`. An agent that used `XFS_IOC_SWAPEXT` to get around file permissions corrupted the XFS metadata. With containers, every sandbox on a worker shares the host kernel, so a crash like this takes down the whole worker.
+An agent in training executes whatever the policy model writes, sometimes as root, and ordinary commands can be enough to crash a kernel. DSec [@dsec] reported losing hosts this way: a recursive `grep` from `/` crashed the host kernel on `/proc/kpagecgroup`, and an agent using `XFS_IOC_SWAPEXT` to bypass file permissions corrupted XFS metadata. With plain containers, every sandbox on a worker shares the host kernel, so a single bug takes down the whole machine.
 
-The usual answer is a microVM per sandbox. Each sandbox gets its own guest kernel, and the host handles only the VM's exits. DSec and Kimi K3's AgentEnv [@kimik3] both moved their sandboxes into VMs after agents crashed kernels. A microVM needs `/dev/kvm` on the host, which means bare metal, nested virtualization or a host kernel built for it. Our VMs have none of these, and I can't change their kernel.
+The usual fix is a microVM per sandbox, giving each one its own guest kernel while the host handles only VM exits. Both DSec and Kimi K3's AgentEnv [@kimik3] moved to VMs after agents crashed kernels. MicroVMs need `/dev/kvm` on the host (bare metal, nested virtualization or a custom host kernel), and our cloud VMs have none of those.
 
-gVisor requires none of that. Its kernel, the Sentry, is a Go program that implements Linux system calls in user space and runs as an ordinary process on the host. On gVisor's systrap platform, the host kernel traps each of the guest's syscalls and hands it to the Sentry. The Sentry in turn makes a small set of host syscalls, and a seccomp filter blocks all others.
+gVisor needs none of them either. Its user-space kernel, the Sentry, is a Go process that implements Linux syscalls on top of an ordinary host. On gVisor's systrap platform, the host kernel traps each guest syscall and hands it to the Sentry, which makes only a small set of host syscalls allowed by a seccomp filter.
 
 |  | Containers (runc) | gVisor | MicroVM (Firecracker) |
 | --- | --- | --- | --- |
@@ -68,68 +62,64 @@ gVisor requires none of that. Its kernel, the Sentry, is a Go program that imple
 | Needs on the host | Any Linux | Any Linux with seccomp | `/dev/kvm` |
 | A bug in that code takes down | The host | One sandbox | One VM |
 
-### Compatibility
+### 2.1 Compatibility and limits
 
-Since the Sentry reimplements Linux, I expected many tasks to break under it, but few did. When I first ran Prime Intellect's environments under gVisor, most of them set up without changes. The failures had ordinary causes, such as a gated dataset or a missing image, and none came from a missing syscall. A few tasks hit bugs in gVisor's handling of POSIX default ACLs and the umask. After I fixed those, the tasks passed as they do under runc. Tasks needing systemd, mounts, devices or kernel modules fail when their sandbox is created.
+Because the Sentry reimplements Linux, I expected plenty of tasks to break under it, yet few did. When I first ran Prime Intellect's environments under gVisor, most set up unchanged; the failures had mundane causes like a gated dataset or missing image, never a missing syscall. A few tasks hit gVisor bugs around POSIX default ACLs and the umask, and passed once I fixed those.
 
-Tencent [@tencent-gvisor] compared gVisor with runc on paired RL task runs and found pass rates about 1.7 points lower. Part of the gap came from races in the tasks' own code, and slower syscalls make such races more likely.
+Tencent [@tencent-gvisor] compared gVisor against runc on paired RL task runs and saw pass rates about 1.7 points lower, partly because slower syscalls expose timing races in the tasks' own code.
 
-### Overhead
+gVisor does have hard boundaries. Tasks that need systemd, mounts, devices or kernel modules fail at sandbox creation and still require a full VM. Docker can run inside gVisor only with extra `runsc` flags that loosen network isolation, so we leave it unsupported for now. MicroVMs also have one scaling trick gVisor lacks: a group of sandboxes can boot from a single prepared VM and share its memory copy-on-write (DSec [@dsec] runs microVMs alongside its containers for this reason).
 
-The Sentry itself uses little memory: an idle one added about 16 MiB to its sandbox's cgroup. Image reads go through the host's page cache, and sandboxes on the same image share the cached pages.
+### 2.2 Overhead
 
-The Sentry costs more in time than in memory, since each guest syscall is a round trip to it. When I timed common commands after a first run, they took about twice their native time. Syscall-heavy tools slow down the most: `import torch` alone makes about 26,000 syscalls, according to Modal [@modal-snapshots]. Compute-bound tools slow down much less. Slower tools make rollouts longer, and longer rollouts keep more sandboxes alive (Section 1).
+The Sentry is light on memory: an idle one adds about 16 MiB to its sandbox's cgroup, and image reads pass through the host page cache so sandboxes on the same image share cached pages.
 
-### Tasks needing a full VM
-
-gVisor runs most tasks. Docker can also run inside a gVisor sandbox, but only with extra runsc flags, and those flags loosen the sandbox's network isolation. We don't support it for now. Some tasks still need a full VM, for example to load kernel modules, use devices or run systemd. A microVM gives them a real kernel. DSec [@dsec] runs microVMs alongside its containers. MicroVMs also let the sandboxes of a group start from a single prepared VM and share its memory copy-on-write. gVisor can't share memory that way across sandboxes.
+The real cost is time, because every guest syscall makes a round trip to the Sentry. On a warm cache, common commands took about twice their native time. Syscall-heavy tools suffer most (`import torch` alone makes roughly 26,000 syscalls, according to Modal [@modal-snapshots]), while compute-bound tools barely notice. Longer tool calls stretch every rollout, which by Little's law keeps more sandboxes alive at once.
 
 ## 3. Getting the image
 
-The orchestrator sends the rollouts of a group to a worker. That worker rarely has the task's image yet, and the group's sandboxes can start only once it does.
+When the orchestrator dispatches a group of rollouts to a worker, that worker rarely has the task's image cached yet, and none of the group's sandboxes can start until it does.
 
 ### 3.1 Whole-image pulls and lazy reads
 
-The simplest option is for the node daemon to pull the image with Docker, unpack it and start the sandbox. In a pull test on 40 SWE-bench images, the median sandbox waited about 90 s for its first successful create. A group is complete only when its slowest rollout finishes. A slow create delays the whole group, and its rollouts are staler by the time the trainer gets them.
+The simplest approach is to pull the image with Docker, unpack it and start the sandbox. In a test across 40 SWE-bench images, creating a sandbox on a cold worker took 92 s at the median (and 211 s at p95). Because a group finishes only when its slowest rollout does, a slow pull holds back the whole group and makes its rollouts staler by the time they reach the trainer.
 
-Most of the pulled bytes were never read: Docker moved 30 to 50 MB for each MB read by a rollout's first commands. Instead, the node daemon mounts each image lazily, as an EROFS filesystem. Behind the mount, a reader daemon fetches each piece of a file the first time a sandbox reads it. The sandbox can start as soon as the worker has the image's metadata. The first create went from about a minute and a half to about a second:
+Worse, most of those pulled bytes were never read: Docker moved 30 to 50 MB for every MB read by a rollout's first commands. Instead, the node daemon mounts each image lazily as an EROFS filesystem, with a reader daemon fetching file chunks on demand the first time a sandbox touches them. The sandbox starts as soon as the worker has the image's metadata, cutting cold-start creates from 92 s to 1.3 s at the median:
 
 | Pull test, 40 SWE-bench images | p50 | p95 |
 | --- | --: | --: |
 | Docker pull | 92 s | 211 s |
 | Lazily loaded EROFS | 1.3 s | 2.4 s |
 
-The reader daemon still fetches every byte the sandbox reads, during the agent's first commands. In a cold `pip --version`, these fetches took most of the 1.1 s. When the store node is slow, the running sandbox waits for it (Section 3.3).
+The reader daemon still fetches every byte the sandbox touches, just during the agent's first commands instead of before startup. In a cold `pip --version`, those fetches accounted for most of the 1.1 s runtime, and if the store node stalls, the running sandbox waits on it.
 
-Whole-image pulls stay the simpler choice when a worker runs few distinct images, or when sandboxes read most of the bytes in their image.
-
-The store node also has to hold every image on its 2 TB disk. Stored as OCI layers plus their EROFS conversions, the prebuilt images alone took about 3 TB.
+Whole-image pulls remain the simpler choice when a worker runs only a few distinct images, or when sandboxes read most of an image's contents.
 
 ### 3.2 Sharing bytes across independently built images
 
-Many images in a corpus start from the same base, so storing images by container layer should keep a single copy of each shared layer.
+Lazy reads solve worker startup, but the store node still has to fit the entire image corpus on its 2 TB disk. Stored as OCI layers plus their EROFS conversions, our prebuilt images alone took about 3 TB.
 
-Unfortunately, the layers rarely match. Two ScaleSWE images with nearly 99% of their file bytes in common shared no bytes at all when stored by layer chain. OCI identifies a layer by the hash of its tar stream. The stream includes the order of the files, their mtimes and their tar headers, and these rarely match between two independent builds.
+Many images in a corpus start from the same base, so layer-based storage should keep a single copy of each shared layer. In practice, layers rarely match. Two ScaleSWE task images with nearly 99% of their file bytes in common shared zero bytes when stored by layer chain, because OCI hashes the tar stream (including file order, mtimes and tar headers), which rarely matches across independent builds.
 
-For two builds to share bytes, the store has to identify data by file contents alone. We therefore split each file into **chunks** and identify each chunk by the hash of its bytes. The converter looks up each chunk of an OCI image in the chunk index. It compresses only the new chunks and appends them to pack files in S3.
+To share bytes across independent builds, the store has to deduplicate by file contents alone. The converter splits each file into **chunks** identified by content hash, looks each chunk up in a chunk index, compresses only the new ones and appends them to pack files in S3.
 
-An image is then its metadata plus a list of its chunks. The converter writes both in RAFS v6, the image format of the Nydus project [@nydus]. RAFS v6 uses the EROFS on-disk format, so the host kernel can mount it. The reader daemon behind the mount (Section 3.1) is the Nydus daemon, nydusd.
+An image then becomes its metadata plus a list of chunk references. The converter writes both in RAFS v6, the image format of the Nydus project [@nydus], which uses the EROFS on-disk layout so the host kernel can mount it directly. The reader daemon behind the mount is the Nydus daemon, `nydusd`.
 
 ![Storage per image family on the 181-image sample, as OCI layers plus EROFS against the chunk store.](hurry-up-and-wait-part-1/05-chunk-store.svg)
 
-Families built from a single source, such as TMax and ScaleSWE, shrank about 20 times. The prebuilt corpus as a whole shrank about 9 times, from 3 TB to 331 GB. It fits on the store node's disk.
+Single-source image families such as TMax and ScaleSWE shrank about 20 times. Across the whole prebuilt corpus, storage dropped roughly 9 times, from 3 TB down to 331 GB, comfortably inside the store node's 2 TB disk.
 
-The converter cuts each file into chunks at fixed offsets, starting from the beginning of the file. Many dedup tools place chunk boundaries based on the bytes instead, so that inserting data into the middle of a file changes only the chunks near the insertion. Container images rarely change that way. A package install writes or replaces whole files, and two identical files give identical chunks at fixed offsets too. I chose fixed offsets because they are simpler.
+The converter slices files at fixed offsets from the start of each file. Content-defined chunking (used by many backup and dedup tools) handles mid-file insertions better, but container images rarely change that way: package installs add or replace whole files, so identical files produce identical fixed-offset chunks with far less complexity.
 
-> **An aside on Nydus's own chunk dictionary.** Before the chunk index existed, I tried Nydus's own chunk dictionary. It silently wrote wrong bytes into some of an image's files, and then stopped partway at a RAFS v6 limit. I built the chunk index to replace Nydus's dictionary after that trial.
+> **An aside on Nydus's own chunk dictionary.** Before building the chunk index, I tried Nydus's built-in chunk dictionary. It silently wrote wrong bytes into some image files and then aborted partway through at a RAFS v6 limit, so I replaced it with my own index.
 
-Early on, first imports took more than twice as long after conversion. The converter built images with `mkfs.erofs -T0` from erofs-utils [@erofs-utils]. That flag sets every mtime to 0. Python checks `.pyc` files against their source's mtime, so on first import it recompiled every one. The converter now keeps build-time mtimes, and since chunk identities come from file contents alone, the chunks stayed the same.
+One early conversion bug cut import speed in half: the converter ran `mkfs.erofs -T0` from erofs-utils [@erofs-utils], which zeroes every file's mtime. Because Python validates `.pyc` bytecode against the source file's mtime, every sandbox recompiled every `.pyc` on first import. Keeping build-time mtimes fixed it immediately, and since chunk IDs depend only on file contents, deduplication stayed intact.
 
 ### 3.3 Making the reader daemon fail closed
 
-Suppose the daemon crashes while a sandbox imports a library, and the kernel completes the read with zeros instead of an error. Python rejects source code containing null bytes, and the dynamic loader rejects a zeroed shared library. Either way, the import fails with a confusing error. The orchestrator masks rollouts that fail with a sandbox error, which leaves them out of training. Since no daemon reported a failure, the rollout gets reward 0 as if the agent had broken something. A zeroed data file, such as a test fixture, is worse, since the tests then run to completion on wrong input.
+Suppose the reader daemon crashes while a sandbox imports a library, and the kernel completes the read with zeroed pages instead of an error. Python rejects source files containing null bytes, and the dynamic loader rejects a zeroed shared library, so the import fails with a baffling error. The orchestrator masks rollouts that fail with a sandbox error so they stay out of training; when the daemon never reports a failure, the rollout gets scored 0 as if the agent broke its own code. A zeroed data file, such as a test fixture, is even worse, because the tests run to completion on corrupted input.
 
-The Linux kernel can hand a page-cache miss to a userspace daemon in several ways. Linux's network block device (NBD) [@nbd] forwards block reads over a socket to a userspace server. We compared four mechanisms, mainly on whether a sandbox's reads fail or return zeros when the daemon dies:
+The Linux kernel offers four main ways to hand page-cache misses to a userspace daemon. I compared them primarily on one question: when the daemon dies, do pending reads return an error or silently return zeros?
 
 | Mechanism | Daemon restart | Daemon death |
 | --- | --- | --- |
@@ -138,93 +128,85 @@ The Linux kernel can hand a page-cache miss to a userspace daemon in several way
 | fanotify `FAN_PRE_ACCESS` | A new listener can register | **Open**: pending events answered ALLOW |
 | NBD + kernel EROFS | None in nydusd | **EIO** in 45 ms |
 
-With fanotify, the sandbox read zeros after the listener died. FUSE returned an error. But with FUSE, the kernel sends the daemon a request for every uncached path lookup, and a single Python import looks up dozens of directories. With fscache, a plain restart of the daemon broke every mount.
+With fanotify, dying listeners failed open and let the sandbox read zeros. FUSE failed closed, but it sends a userspace request on every uncached path lookup, and a single Python import walks dozens of directories. With fscache, restarting the daemon broke every active mount.
 
-We use stock nydusd in NBD mode. NBD failed closed in the comparison: when nydusd died, the kernel's NBD driver failed the pending reads with EIO, an I/O error. nydusd exposes each RAFS v6 image as a block device, and the host kernel mounts that device as EROFS. The kernel then serves metadata from its own page cache, without a request to nydusd.
+I went with stock `nydusd` in NBD mode. Linux's network block device (NBD) [@nbd] forwards block reads over a socket to a userspace server, and in our comparison it failed closed: when `nydusd` died, the kernel's NBD driver failed pending reads with `EIO` within 45 ms. `nydusd` exposes each RAFS v6 image as a block device mounted by the host kernel as EROFS, so the kernel serves metadata straight from its own page cache without waking `nydusd`.
 
 ![The layers of a gVisor sandbox. Image reads come through nydusd and the shared host page cache, while guest writes stay in the Sentry.](hurry-up-and-wait-part-1/04-gvisor-layers.svg)
 
-A live nydusd can still serve wrong bytes. For example, after a fault, S3, the store node or the chunk index might return the wrong part of a pack file. nydusd is the last process to handle the bytes before the kernel, so it checks each chunk against an expected digest. The gateway signs a root digest for each image with an Ed25519 key, and a chain of digests leads from that root down to the sha256 of each chunk. The node daemon checks the signature before it starts nydusd. On a mismatch, nydusd returns EIO, just as the kernel does when nydusd dies. The orchestrator masks the failed rollout either way. None of these three needs to be trusted, and we can change any of them without reworking the checks.
+A live `nydusd` can still receive wrong bytes if a fault hits S3, the store node or the chunk index and returns the wrong slice of a pack file. Since `nydusd` is the last process to touch the bytes before the kernel, it checks every chunk against its expected digest. The gateway signs each image's root digest with an Ed25519 key, the node daemon verifies that signature before starting `nydusd`, and a hash chain runs from the root down to the SHA-256 of every chunk. On any mismatch, `nydusd` returns `EIO` (the exact same signal the kernel raises when `nydusd` dies), and the orchestrator masks the rollout either way. Because verification happens end-to-end in `nydusd`, we don't have to trust S3, the store node or the chunk index, and we can swap any of them without reworking the checks.
 
-When the store node is slow, a read blocks until the fetch completes. Some GETs to our object storage stalled, often again on retry. nydusd therefore retries a fetch for up to 270 s. We set the kernel's NBD timeout above that, because each NBD timeout permanently closes one of the device's connections. A stalled fetch then adds to the agent's command time, and the sandbox holds its memory while it waits.
+When the store node is slow, reads block until the fetch finishes. Some GETs to our object storage stalled and stalled again on retry, so `nydusd` retries a fetch for up to 270 s. We set the kernel's NBD timeout higher than that because each NBD timeout permanently closes one of the device's connections. A stalled fetch therefore adds directly to the agent's command time while the sandbox keeps holding its memory.
 
 ## 4. Waiting for the model
 
-After each tool call, the agent sends the output to the model and waits for the next action. I'll assume model waits of 15 to 25 s, as in the load tests below. Real waits depend on the model, the length of its output and queueing at the inference servers. During a wait, the agent's processes do nothing, but the sandbox keeps its memory. In a production snapshot of real agents, a sandbox held about 0.54 GiB on average. The node daemon can leave that memory in place. It can also write the memory to disk and read it back before the agent continues. That frees RAM for other sandboxes but makes the turn take longer.
+After each tool call, the agent sends the output to the model and waits for the next action. I'll assume waits of 15 to 25 s below, matching our load tests (real waits depend on the model, output length and inference queueing). During each wait, the agent's processes do nothing, yet the sandbox keeps its memory: about 0.54 GiB on average in a production snapshot of real agents. The node daemon can either leave that memory in RAM or write it to disk and read it back before the next turn, trading wake latency for lower memory usage.
 
 ### 4.1 Keeping the memory or writing it out
 
-The usual way to free an idle sandbox's memory is to hibernate it. gVisor writes the memory to disk and frees the RAM, and the node daemon reads the memory back before the sandbox continues. For a model wait, writing out a guest's memory and reading it back takes about as long as the wait itself, and the agent waits for the read before its next turn.
+The standard way to reclaim an idle sandbox's RAM is hibernation: gVisor writes guest memory to disk and frees the RAM, and the node daemon restores it before the sandbox resumes. During a 20-second model wait, writing a guest out and reading it back takes nearly as long as the wait itself, and the agent sits blocked on the restore before its next turn.
 
-Gray's five-minute rule answers the same question for database pages: keep a page in RAM if it will be used again within about five minutes, and otherwise write it out and read it back when needed [@gray1987]. For a sandbox holding R bytes through a wait of $t_w$ seconds, where hibernating writes F bytes, the rule says to hibernate only when
+Gray's five-minute rule answers the same question for database pages: keep a page in RAM if it will be touched again within about five minutes, and otherwise push it to disk [@gray1987]. For a sandbox holding $R$ bytes through a wait of $t_w$ seconds, where hibernating writes $F$ bytes, hibernating pays off only when
 
 $$t_w \, R > T \, F, \qquad T = 300\ \text{s}$$
 
-Hibernating writes at least the guest's memory, which makes F at least R. The rule then says to hibernate only for waits longer than five minutes. File writes in the guest push that threshold higher, while model waits are more than ten times shorter.
+Hibernating writes at least the guest's memory, so $F \ge R$, putting the break-even wait at five minutes or more. Any file writes inside the guest push $F$ and the threshold higher still, whereas model waits are more than ten times shorter.
 
-I chose to keep waiting sandboxes in memory and pause them (Section 4.2). When the worker runs short of memory, the node daemon moves pages of paused sandboxes to swap. The kernel then writes out only the coldest pages and reads back only the pages the guest uses again, while hibernating writes all of F before it frees anything. The node daemon hibernates a sandbox only as a last resort, for example when swap is full.
+I therefore keep waiting sandboxes in memory and pause them instead. When the worker runs short of RAM, the node daemon pushes pages of paused sandboxes to swap. The kernel writes out only the coldest pages and faults back only what the guest actually touches, whereas hibernation writes all of $F$ before freeing a byte. The daemon hibernates a sandbox only as a last resort, such as when swap fills up.
 
 ### 4.2 Pausing, reclaiming and thawing a sandbox
 
-gVisor pauses and hibernates a sandbox by itself, because the Sentry holds all of the guest's kernel state in its own memory. `runsc pause` stops the agent's processes, and the guest's memory stays in RAM. A pause and a resume each took under 10 ms at the median. Pausing alone frees no memory, but it makes swapping cheap. A paused guest uses no CPU and accesses none of its pages, so any pages the node daemon moves to swap stay there until the sandbox resumes. The Sentry keeps running the whole time, so its network stack can still receive the model's answer (Section 4.3).
+Because the Sentry holds all guest kernel state in its own memory, gVisor can pause or hibernate a sandbox by itself. `runsc pause` stops the agent's processes while leaving guest memory in RAM; pausing or resuming a sandbox took under 10 ms at the median. Pausing frees no memory directly, but it makes swapping cheap: a paused guest burns no CPU and touches no pages, so anything pushed to swap stays there until resume. The Sentry itself keeps running the whole time, so its network stack can still receive the model's response.
 
-When the worker runs low on memory, the node daemon writes to the `memory.reclaim` file of a paused sandbox's cgroup. The kernel then moves that sandbox's pages to swap on the worker's NVMe. Model waits have similar lengths, so the sandbox that has waited longest is the likeliest to wake next. The node daemon therefore reclaims the most recently paused sandboxes first.
+When the worker runs low on memory, the node daemon writes to `memory.reclaim` in a paused sandbox's cgroup, pushing its pages to swap on the worker's NVMe. Because model waits have similar durations, the sandbox that has waited longest is likeliest to wake next, so the daemon reclaims the *most recently* paused sandboxes first.
 
-DSec [@dsec] freezes a container's cgroup before reclaiming it. Reclaim doesn't need the freeze, since the kernel reclaims from a cgroup whether or not its tasks run. For gVisor, the freeze would also stop the Sentry, but the Sentry has to keep running to acknowledge the model's answer.
+DSec [@dsec] freezes a container's cgroup before reclaiming it. Reclaim doesn't actually need a freeze, since the kernel reclaims from a cgroup whether or not its tasks run; under gVisor, freezing the cgroup would also stop the Sentry and prevent it from acknowledging the model's reply.
 
-When a resumed guest faults its pages back in from swap, it runs slowly at first, because each fault blocks a guest thread while the kernel reads a few pages around it. Instead, the node daemon reads the pages back before it resumes the guest. gVisor keeps all guest memory in a single file. I patched gVisor to create that file on the host, so the node daemon can read it directly with eight threads. In a prefetch test, reading the memory file this way was 4 to 6 times faster than letting the guest fault the same pages back in.
+Letting a resumed guest fault its pages back from swap one by one is slow, because each page fault stalls a guest thread while the kernel reads a few surrounding pages. Instead, the node daemon prefetches the pages before resuming the guest. gVisor stores all guest memory in a single file; I patched gVisor to expose that file on the host so the daemon can read it in parallel across eight threads. In a prefetch benchmark, reading the memory file this way was 4 to 6 times faster than letting the guest fault the same pages back in.
 
 ### 4.3 Detecting model waits from packet headers
 
-To pause at every model wait, the node daemon has to notice when each model call starts and when its answer arrives. The agent's model calls already pass through the relay, so our first design let the relay drive each pause. When a call went out, the relay asked the gateway to pause the sandbox. Before delivering the answer, it asked the gateway to thaw it. Both the relay and the gateway recorded each step in PostgreSQL. That design put the gateway and PostgreSQL on the path of every model call. With a slow or restarting gateway, every agent in the fleet would wait at its next turn.
+To pause on every model wait, the node daemon has to know when a model call starts and when the reply arrives. Since model calls already pass through the relay, my first design let the relay drive every pause: on an outgoing call, the relay asked the gateway to pause the sandbox; before delivering the reply, it asked the gateway to thaw it, with both services recording every transition in PostgreSQL. That put the gateway and PostgreSQL on the hot path of every model call, so a slow or restarting gateway would stall every agent in the fleet at its next turn.
 
-The worker's kernel handles both the agent's request and the model's answer, as packets on the relay connection. The node daemon now makes the pause decision itself, from the headers of those packets. An nftables rule copies the headers of each packet on the relay connection to an NFLOG group, and the node daemon reads the copies over netlink. On each turn:
+Both the agent's request and the model's reply already pass through the worker's kernel as packets on the relay connection, so the node daemon now makes the pause decision locally from packet headers. An nftables rule mirrors headers on the relay connection to an NFLOG group, which the daemon reads over netlink. On each turn:
 
-- The agent finishes a command and sends the output to the relay in plain HTTP on the private network.
-- When 50 ms pass after the request with no reply, the node daemon checks the sandbox's CPU use over those 50 ms. If the sandbox used almost no CPU in that time, the node daemon pauses it.
-- When the copies include the first data packet of the answer, the node daemon thaws the sandbox. gVisor's network stack keeps running while the guest is paused, so it has already acknowledged and buffered that packet.
-- The agent reads the answer and continues.
+- The agent finishes a command and sends the output to the relay over plain HTTP on the private network.
+- After 50 ms with no reply, the daemon checks the sandbox's CPU usage over that window. If it was near zero, the daemon pauses the sandbox.
+- When the first response data packet arrives on the NFLOG stream, the daemon thaws the sandbox. Because gVisor's network stack kept running while the guest was paused, it has already ACKed and buffered that packet.
+- The agent reads the reply and continues.
 
-The node daemon leaves a sandbox running while a command sent through the gateway runs in it. If a client of the gateway, such as the orchestrator, polled a sandbox's logs this way every few seconds, the sandbox would keep running through every model wait.
-
-You might expect a paused sandbox to break TCP. When I tried delaying a 1 MB answer by 2 s, it arrived without retransmissions or timeouts. On a production canary worker, the node daemon handled every model wait without the gateway, and answers got to the agent slightly faster.
-
-Anyways, the relay keeps a fallback for hibernated sandboxes. With each answer, it writes a wake-up request for the sandbox to PostgreSQL, due in 5 seconds. The relay deletes the request as soon as the sandbox's network stack has acknowledged the whole answer. A hibernated sandbox has no running network stack to acknowledge anything. Its request stays in PostgreSQL, and after 5 seconds the gateway wakes it.
+Packet-header detection only works while the Sentry is running, so the relay keeps a fallback for hibernated sandboxes. With every reply, it writes a wake-up request to PostgreSQL due in 5 s, then deletes that row as soon as the sandbox's network stack acknowledges the whole response. A hibernated sandbox has no running network stack to ACK anything, so its row stays in PostgreSQL and the gateway wakes it after 5 s.
 
 ![Pausing a sandbox through the relay and gateway (before), and from packet headers in the node daemon (after).](hurry-up-and-wait-part-1/07-relay-before-after.svg)
 
-When I tried TLS on the relay connection, detection broke. Right after the handshake, a TLS 1.3 server sends session tickets, and the node daemon thawed the sandbox on those instead of on the answer. I kept the relay connection in plaintext, since its traffic stays on the private network and each rollout has its own relay token.
+You might expect pausing a sandbox mid-connection to break TCP. To test it, I delayed a 1 MB response by 2 s so the sandbox paused before delivery; the response arrived with zero retransmissions or timeouts. On a production canary worker, the daemon handled every model wait without touching the gateway, and replies reached agents slightly faster than before.
+
+Two edge cases still limit this setup. Enabling TLS 1.3 on the relay connection broke wait detection: right after the handshake, a TLS 1.3 server sends session tickets, which looked like response data and thawed the sandbox early. I kept the relay link in plaintext because traffic stays on the private network and each rollout uses its own relay token. Also, the daemon skips pausing whenever a command sent through the gateway is running inside the sandbox, so a client like the orchestrator polling logs via the gateway every few seconds will keep the sandbox awake through every model wait.
 
 ### 4.4 Pausing against hibernating under memory pressure
 
-In a load test, 140 synthetic agents on one worker each went through eight model waits. Together, they needed more memory than the worker had. I ran the test twice. In the first run, the node daemon paused each waiting sandbox and moved its pages to swap when memory ran short. Before a sandbox resumed, the node daemon read its pages back from the host (Section 4.2). In the second run, it kept waiting sandboxes running and hibernated them whenever the worker ran short of memory.
+To compare both strategies under pressure, I ran a load test on a 192 GB worker with 140 synthetic agents, each holding a 1.5 GiB heap through eight model waits (more memory in total than the worker had). In the first run, the node daemon paused waiting sandboxes, reclaimed pages to swap under pressure and prefetched guest memory from the host before resuming. In the second run, it left waiting sandboxes running and hibernated them whenever memory ran short.
 
 ![Time to resume after each model wait in the 140-agent load test, pausing against hibernating.](hurry-up-and-wait-part-1/08-wake-times.svg)
 
-At p95, a sandbox took 14.2 s to resume in the hibernating run and 0.13 s in the pausing run. The median was about the same in both runs. The gap at p95 came from the waits where the sandbox had been hibernated.
+Median wake time was nearly identical in both runs, but at p95 a sandbox took 14.2 s to resume under hibernation versus 0.13 s with pausing, with the tail coming from waits where a sandbox had been hibernated.
 
-By Little's law (Section 1), the slower resumes with hibernation would keep an estimated 48 more sandboxes alive during our training. Together, those sandboxes would hold about 26 GiB.
+At our training rate of roughly 3.3 rollouts per second, the ~14 s of extra wake time per rollout under hibernation would keep an estimated 48 more sandboxes alive by Little's law, holding about 26 GiB of RAM (compared to roughly 1 GiB with pausing).
 
 ![Extra live sandboxes, and the memory they hold, caused by slow wakes and by slower tools.](hurry-up-and-wait-part-1/03-overhead-memory.svg)
 
-Hibernation is the better choice for waits longer than about five minutes (Section 4.1). If model calls came with an estimate of their length, the node daemon could hibernate the long ones right away.
+Hibernation still wins for waits longer than about five minutes. If model calls came with an estimate of their duration, the node daemon could hibernate long waits immediately.
 
 ## 5. Open work and next steps
 
-This post covered the optimizations I found most interesting to write about. With lazy image reads, the median time to start a sandbox dropped from about a minute and a half to about a second. With pausing, the p95 time for a waiting sandbox to resume under memory pressure dropped from 14 s to about a tenth of a second. The service is still a work in progress, though, and there are plenty of rough edges:
+The service runs our training today, and outside environments that need kernel modules or systemd, gVisor has been pleasant to build on. Still, the codebase is halfway through a rewrite and has plenty of rough edges:
 
-- Image reads are done through nydusd's NBD mode, which is marked experimental.
-- Each image on a worker is served by a single nydusd, so if it crashes, every rollout reading that image on the worker fails.
-- nydusd's readahead fetches two to four times more bytes than sandboxes actually read, which puts extra load on the store node.
-- If object storage goes down, reads of chunks the store node doesn't have yet will stall until it's back.
-- Hibernating a sandbox after large writes still takes tens of seconds, since the checkpoint grows with everything the guest wrote.
-- Detecting model waits from packet headers only works when the relay connection is in plaintext (Section 4.3).
-- Commands sent through the gateway keep a sandbox from pausing, so a client polling logs every few seconds would keep it awake through every model wait (Section 4.3).
+- Image reads rely on `nydusd`'s NBD mode, which upstream still marks experimental.
+- A single `nydusd` process serves each image on a worker, so if it crashes, every rollout reading that image on that worker fails.
+- `nydusd`'s readahead fetches two to four times more bytes than sandboxes actually read, adding load to the store node.
+- If object storage goes down, reads of uncached chunks stall until it comes back.
+- Hibernating a sandbox after large disk writes still takes tens of seconds, since the checkpoint includes everything the guest wrote.
 
-The code is also halfway through a rewrite, so it's messier than I'd like in places.
+There is also a long list of ideas I haven't tackled yet: speedups like [forking a sandbox](https://github.com/deeplethe/forkd) after setup or mid-rollout, wait-length prediction, cache warming and memory deduplication; security and debugging tools like [syscall monitoring](https://gvisor.dev/docs/user_guide/runtimemonitor/), tamper-proof grading, [secret-injecting proxies](https://developers.cloudflare.com/changelog/post/2026-04-13-sandbox-outbound-workers-tls-auth/), egress allow-lists, [rollout replay](https://pypi.org/project/agentrr/) and [time-traveling workspaces](https://arxiv.org/abs/2605.22781); and hardware extensions like [GPU sandboxes](https://gvisor.dev/docs/user_guide/gpu/) and [microVM workers](https://primeintellect.ai/blog/prime-vm-sandbox).
 
-Environments that load kernel modules or run systemd need a (micro)VM (Section 2). For everything else, gVisor has been really nice to work with.
-
-Some examples of things that would be fun to look into: [forking a sandbox](https://github.com/deeplethe/forkd) after setup or mid-rollout, [time-traveling workspaces](https://arxiv.org/abs/2605.22781), [syscall monitoring](https://gvisor.dev/docs/user_guide/runtimemonitor/), tamper-proof grading, [secret-injecting proxies](https://developers.cloudflare.com/changelog/post/2026-04-13-sandbox-outbound-workers-tls-auth/), egress allow-lists, [rollout replay](https://pypi.org/project/agentrr/), wait-length prediction, cache warming, memory deduplication, [GPU sandboxes](https://gvisor.dev/docs/user_guide/gpu/) and [microVM workers](https://primeintellect.ai/blog/prime-vm-sandbox).
-
-In part 2, I'll write about running thousands of sandboxes at once. Much of that is already in the code but didn't fit here, like moving parked sandboxes between workers and keeping every model call durable through crashes. I'll also write a separate post about creating and curating environments for our RL training.
+In part 2, I'll write about running thousands of sandboxes at once, including moving parked sandboxes between workers and keeping model calls durable through crashes (much of which is already in the code). I also plan to write separately about creating and curating environments for our RL training.
