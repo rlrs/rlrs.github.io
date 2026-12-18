@@ -44,11 +44,9 @@ and publishes `dist/` to GitHub Pages. Files left over from deleted pages are re
   `/blog/<slug>.md` next to the page), and a "Cite this post" BibTeX entry. `/llms.txt` indexes all posts.
 - `static/` is copied to `dist/static/` as-is.
 - **Site settings** live in `config.yml`: `site_name`, `author`, `base_url`, `description`, the header's
-  `tagline` (one-line Markdown) and `clock` (city + time zone), and the home page's `upcoming` (unpublished
-  titles shown, unlinked, at the top of Writing), `projects` and `elsewhere` lists.
-  `sky:` turns on the home page's dithered view of the sky over the Øresund and a lit 3D figure next to each
-  post (`static/sky.js`; `slider: true` adds a time-of-day slider). Older dither experiments live in
-  `experiments/` (not part of the site).
+  `tagline` (one-line Markdown), and the home page's `upcoming` (unpublished titles shown, unlinked, at the
+  top of Writing), `projects` and `elsewhere` lists. Older dither experiments live in `experiments/` and
+  `static/sky.js` (not enabled on the home page).
 - **Theme:** Jinja2 templates in `theme/`; plain CSS in `theme/site.css`, written to `dist/site.css` together
   with the Pygments colours. Colours are CSS variables at the top of `site.css`, swapped for dark mode. The font
   is self-hosted Site Serif (a renamed Latin subset of Charis SIL, i.e. Charter) in `static/fonts/`, SIL OFL.

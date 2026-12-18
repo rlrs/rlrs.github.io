@@ -81,10 +81,19 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 [hidden] { display: none !important; }
 ::selection { background: var(--accent-soft); color: var(--ink); }
 
-/* small section labels ("Writing", "Projects", ...) */
+/* quiet section labels on the home page ("Writing", "Projects") */
+.section-label {
+  margin-bottom: .85rem;
+  font-size: .92rem;
+  font-weight: 400;
+  font-style: italic;
+  color: var(--muted);
+}
+
+/* small section labels on posts ("On this page", series) */
 .label {
   margin-bottom: .5rem;
-  font-size: 1.15rem;
+  font-size: 1.05rem;
   font-weight: 700;
   color: var(--ink);
 }
@@ -121,50 +130,29 @@ main { flex: 1; }
   flex-wrap: wrap;
   justify-content: space-between;
   gap: .5rem 1.5rem;
-  margin-top: 3.5rem;
-  padding-bottom: 2rem;
-  font-size: .9rem;
+  margin-top: 4rem;
+  padding: 1.25rem 0 2rem;
+  border-top: 1px solid var(--line);
+  font-size: .88rem;
   color: var(--muted);
 }
 .site-footer a:hover, .back:hover { color: var(--ink); }
-.site-footer .links { display: flex; flex-wrap: wrap; gap: 0 1.25rem; }
+.site-footer .links { display: flex; flex-wrap: wrap; gap: 0 1.15rem; }
 
-/* ---- lists of posts and links ---- */
+/* ---- lists of posts and projects ---- */
 .list { list-style: none; padding: 0; }
-.list a { display: block; padding: .35rem 0; }
+.list li + li { margin-top: 1.25rem; }
+.list a { display: block; }
 .list .row { display: flex; align-items: baseline; justify-content: space-between; gap: 1.25rem; }
-.list span.row { padding: .35rem 0; }   /* upcoming post: not a link yet */
-.list .title { text-wrap: balance; }
-.list .sub { display: block; font-size: .9rem; color: var(--muted); }
-.list time, .list .soon { flex-shrink: 0; font-size: .9rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.list .title { font-size: 1.1rem; font-weight: 700; line-height: 1.3; color: var(--ink); text-wrap: balance; transition: color .15s; }
+.list a:hover .title { color: var(--accent); }
+.list .sub { display: block; margin-top: .22rem; font-size: .95rem; line-height: 1.48; color: var(--muted); }
+.list time, .list .soon { flex-shrink: 0; font-size: .88rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 
-/* home: Writing | Projects + Elsewhere */
-.index { display: grid; gap: 2rem; align-items: start; margin-top: 6rem; }
-.index-side p { margin: 0 0 .6rem; }
-
-/* ---- the sky view and the post figures (static/sky.js; only shown when JavaScript runs) ---- */
-.sky, .plate { display: none; }
-.js .sky { display: block; margin: 3rem 0 0; }
-.js .sky + .index { margin-top: 2rem; }
-.sky-view { height: 190px; }
-.sky-view canvas, .plate canvas { display: block; }
-.js .plate { display: block; width: 56px; height: 56px; }
-.js .list .has-plate { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; align-items: center; gap: .9rem; }
-
-/* time-of-day slider (config.yml: sky: slider: true): a hairline timeline under the view */
-.sky-time { position: relative; margin-top: .4rem; }
-.sky-time input { display: block; width: 100%; height: 18px; margin: 0; background: none; cursor: pointer; -webkit-appearance: none; appearance: none; }
-.sky-time input::-webkit-slider-runnable-track { height: 1px; background: var(--line); }
-.sky-time input::-moz-range-track { height: 1px; background: var(--line); }
-.sky-time input::-webkit-slider-thumb { -webkit-appearance: none; width: 11px; height: 11px; margin-top: -5px; border-radius: 50%; background: var(--ink); border: 2px solid var(--paper); box-shadow: 0 0 0 1px var(--ink); }
-.sky-time input::-moz-range-thumb { width: 9px; height: 9px; border-radius: 50%; background: var(--ink); border: 2px solid var(--paper); box-shadow: 0 0 0 1px var(--ink); }
-.sky-time input:focus-visible { outline: none; }
-.sky-time input:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 1px var(--ink), 0 0 0 4px var(--accent-soft); }
-.sky-nowmark { position: absolute; top: 5px; width: 1px; height: 8px; background: var(--muted); pointer-events: none; }
-.sky-ticks { display: flex; justify-content: space-between; padding: 0 2px; font-size: .68rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.sky-foot { display: flex; justify-content: flex-end; min-height: 1.2em; margin-top: .35rem; font-size: .78rem; }
-.sky-back { color: var(--muted); }
-.sky-back:hover { color: var(--ink); }
+/* home: Writing + Projects */
+.index { display: grid; gap: 2.75rem; margin-top: 3.5rem; }
+.projects .list li + li { margin-top: .95rem; }
+.projects .title { font-size: 1.02rem; }
 
 /* ---- page titles ---- */
 .page-title {
@@ -289,15 +277,15 @@ main { flex: 1; }
 .prose :where(h2) { font-size: 1.3em; margin: 2.2em 0 .6em; }
 .prose :where(h3, h4) { font-size: 1.1em; margin: 1.8em 0 .5em; }
 .prose :where(strong) { font-weight: 700; color: var(--ink); }
-/* links everywhere: black, with a dotted underline; blue on hover */
-.tagline a, .index-side a, .site-footer a, .list .title, .prose :where(a:not(.cite, .anchor, .footnote-backref)) {
+/* inline links: black, with a dotted underline; blue on hover */
+.tagline a, .prose :where(a:not(.cite, .anchor, .footnote-backref)) {
   color: var(--ink);
   text-decoration: underline dotted color-mix(in srgb, var(--ink) 55%, transparent);
   text-decoration-thickness: 1px;
   text-underline-offset: 3px;
   transition: color .15s, text-decoration-color .15s;
 }
-.tagline a:hover, .index-side a:hover, .site-footer a:hover, .list a:hover .title, .prose :where(a:not(.cite, .anchor, .footnote-backref)):hover {
+.tagline a:hover, .prose :where(a:not(.cite, .anchor, .footnote-backref)):hover {
   color: var(--accent);
   text-decoration-color: var(--accent);
 }
@@ -484,14 +472,10 @@ leaderboard-widget { display: block; }
 
 /* ---- wider screens ---- */
 @media (min-width: 640px) {
-  .wrap { padding: 2.5rem 4rem 0; }
+  .wrap { padding: 3rem 3.5rem 0; }
   .site-header { grid-template-columns: 1fr auto; }
   .tools { margin-left: auto; }
-  .index { margin-top: 9rem; }
-  .js .sky { margin-top: 2.5rem; }
-  /* a first guess; static/sky.js then fits the view to the space left in the window (180–250px) */
-  .sky-view { height: clamp(180px, calc(100vh - 720px), 250px); }
-  .archive, .post-layout, .page { margin-top: 6rem; }
+  .archive, .post-layout, .page { margin-top: 5.5rem; }
   .page-title { font-size: 2.75rem; }
   .lb-table .model { max-width: none; white-space: nowrap; overflow-wrap: normal; }
 }
