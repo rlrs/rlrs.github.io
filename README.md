@@ -45,12 +45,14 @@ and publishes `dist/` to GitHub Pages. Files left over from deleted pages are re
 - `static/` is copied to `dist/static/` as-is.
 - **Site settings** live in `config.yml`: `site_name`, `author`, `base_url`, `description`, the header's
   `tagline` (one-line Markdown), and the home page's `upcoming` (unpublished titles shown, unlinked, at the
-  top of Writing), `projects` and `elsewhere` lists. Older dither experiments live in `experiments/` and
-  `static/sky.js` (not enabled on the home page).
+  top of Writing), `projects` and `elsewhere` lists.
+  Set `sky.mode` to `panorama` for the [live Øresund scene](experiments/oresund/README.md)
+  or `dither` for the original sky and post figures (`slider: true` adds a time control to that version).
+  Omit `sky` to disable both. The experiments directory stays out of the site.
 - **Theme:** Jinja2 templates in `theme/`; plain CSS in `theme/site.css`, written to `dist/site.css` together
   with the Pygments colours. Colours are CSS variables at the top of `site.css`, swapped for dark mode. The font
   is self-hosted Site Serif (a renamed Latin subset of Charis SIL, i.e. Charter) in `static/fonts/`, SIL OFL.
-  The built site loads nothing from other hosts.
+  The built site loads nothing from other hosts except optional client-side weather from Open-Meteo on the home page when `sky.mode: panorama` is enabled.
   Each page also gets a generated 1200×630 link-preview card under `/og/`, drawn with the font in `theme/fonts/`.
 - **Favicon:** a sea otter traced into flat colour layers from
   [“Enhydra lutris asleep 3”](https://commons.wikimedia.org/wiki/File:Enhydra_lutris_asleep_3.jpg) by Stan Shebs,

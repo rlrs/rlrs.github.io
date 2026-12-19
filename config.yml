@@ -7,6 +7,11 @@ language: en
 # header: the line under your name (Markdown)
 tagline: ML research engineer at [Danish Foundation Models](https://www.foundationmodels.dk)
 
+# Home panorama. Use mode: dither for the original sky and post figures.
+sky:
+  mode: panorama
+  slider: false   # optional time slider in dither mode
+
 # home page: listed under Projects
 projects:
   - title: sandboxes
