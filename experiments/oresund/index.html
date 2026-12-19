@@ -1,0 +1,145 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="../../static/img/favicon.svg">
+<title>Øresund light study</title>
+<style>
+  body { margin: 5vh auto; width: min(94%, 84rem); font: 1rem/1.5 Georgia, serif; color: #24292c }
+  h1 { font-weight: normal }
+  canvas { display: block; width: 100%; background: #e4e9ec }
+  .view { position:relative }
+  .study { display:grid; gap:1.2rem; align-items:center }
+  .study.split { grid-template-columns: repeat(2, minmax(0,1fr)) }
+  .study.split canvas { aspect-ratio:16/9; object-fit:cover }
+  video, iframe { display:block; width:100%; aspect-ratio:16/9; border:none; background:#101a23 }
+  .sources { display:flex; flex-wrap:wrap; gap:.75rem; align-items:center; margin-bottom:1em }
+  .sources a { text-underline-offset: .2em }
+  .sources [aria-current] { font-weight:bold; text-decoration:none }
+  @media (max-width: 700px) { .study.split { grid-template-columns:1fr } }
+  canvas + canvas { position:absolute; inset:0 }
+  [hidden] { display:none }
+  form { display: flex; flex-wrap: wrap; gap: 1em 2em; margin: 1.5em 0; align-items: end }
+  label { display: grid; gap: .35em }
+  input, button { margin: 0; font: inherit; accent-color: #395c70 }
+  a { color: inherit }
+</style>
+<h1>Øresund light study</h1>
+<nav class="sources" aria-label="Reference view">
+  <a href="./">Sunset</a>
+  <a href="?light=day">Day</a>
+  <a href="?light=night">Night</a>
+  <a href="?light=fog">Fog</a>
+  <a href="?light=wind">Strong wind</a>
+  <a href="?compare=bridge">Compare with bridge footage</a>
+  <a href="?compare=harbour">Compare with Rungsted webcam</a>
+</nav>
+<div class="study">
+<div class="view"><canvas width="2160" height="600" aria-label="Simulated view of Øresund Bridge"></canvas></div>
+</div>
+<template id="bridge">
+  <video controls playsinline muted preload="metadata" aria-label="Øresund Bridge by Swedrone"
+    src="https://upload.wikimedia.org/wikipedia/commons/transcoded/1/1d/%C3%96resund_Bridge_Sweden_Denmark.webm/%C3%96resund_Bridge_Sweden_Denmark.webm.480p.vp9.webm"></video>
+  <p>Right or below, <a href="https://commons.wikimedia.org/wiki/File:Öresund_Bridge_Sweden_Denmark.webm">Öresund Bridge Sweden Denmark</a>
+    by Swedrone, <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>. Play the first few seconds to compare the glitter path and pier shadows. The drone is closer to the deck.</p>
+</template>
+<template id="harbour">
+  <iframe title="Rungsted Havn webcam" allowfullscreen src="https://ipcamlive.com/player/player.php?alias=59e4bb62c174d"></iframe>
+  <p>Right or below, <a href="https://rungsted-havn.dk/webcam-vejret/">Rungsted Havn</a> on the Danish coast. Compare cloud contrast and how the sky reflects in the water. Wind and waves differ inside the breakwater.</p>
+</template>
+<div class="credit"></div>
+<form>
+  <label>Time in UTC <input type="datetime-local" value="2026-03-01T16:30" name="time" required></label>
+  <label>Cloud cover (%) <input type="range" value="28" name="cloud_cover"></label>
+  <label>Humidity (%) <input type="range" value="72" name="relative_humidity_2m"></label>
+  <label>Visibility (km) <input type="range" max="60" value="30" name="visibility"></label>
+  <label>Wind (km/h) <input type="range" max="60" value="22" name="wind_speed_10m"></label>
+  <label>Precipitation (mm) <input type="range" max="5" step=".1" value="0" name="precipitation"></label>
+  <label>Wind from (°) <input type="range" max="360" value="235" name="wind_direction_10m"></label>
+  <button type="button">Now</button>
+  <button type="button" class="weather">Load bridge weather</button>
+  <button type="button" class="pause-sound" hidden>Pause</button>
+</form>
+<p><span class="status">Manual weather.</span> Weather data from <a href="https://open-meteo.com/">Open-Meteo</a>. Adapted from <a href="https://commons.wikimedia.org/wiki/File:Øresund_Bridge_-_Øresund.jpg">Nikos Roussos</a> under <a href="https://creativecommons.org/licenses/by-sa/2.0/">CC BY-SA 2.0</a>.</p>
+<script type="module">
+  import {conditions} from '../../static/sound-weather.js'
+  import {motion} from '../../static/sound-motion.js'
+  const comparison = new URLSearchParams(location.search).get('compare')
+  const study = document.querySelector('.study')
+  for (const link of document.querySelectorAll('nav a')) {
+    if (link.search === location.search) link.setAttribute('aria-current','page')
+  }
+  if (comparison==='bridge' || comparison==='harbour') {
+    const source = document.getElementById(comparison).content.cloneNode(true)
+    document.querySelector('.credit').append(source.querySelector('p'))
+    study.classList.add('split')
+    study.append(source)
+  }
+  const animate = motion(document.querySelector('.view'), document.querySelector('.pause-sound'))
+  const worker = new Worker('../../static/sound-render.js')
+  const form = document.querySelector('form')
+  const ctx = document.querySelector('canvas').getContext('2d')
+  const light = new URLSearchParams(location.search).get('light')
+  if (light==='night') form.elements.time.value = '2026-03-01T22:00'
+  if (light==='day') form.elements.time.value = '2026-06-19T10:00'
+  if (light==='fog') {
+    form.elements.time.value = '2026-03-01T16:46'
+    form.elements.cloud_cover.value = 0
+    form.elements.visibility.value = 3
+  }
+  if (light==='wind') {
+    form.elements.time.value = '2026-03-01T12:00'
+    form.elements.wind_speed_10m.value = 45
+    form.elements.wind_direction_10m.value = 180
+  }
+  const status = document.querySelector('.status')
+  let busy = false, queued = false, forecast, revision = 0
+  function render() {
+    if (busy) { queued = true; return }
+    if (!form.checkValidity()) return
+    const {time, ...weather} = Object.fromEntries(new FormData(form))
+    for (const k in weather) weather[k] = Number(weather[k])
+    weather.visibility *= 1000
+    busy = true
+    worker.postMessage({time:Date.parse(time+'Z'),weather:forecast ?? weather,width:2160,animate:!!animate})
+  }
+  worker.onmessage = ({data:{image,params}}) => {
+    ctx.drawImage(image,0,0)
+    animate?.(image,params)
+    image.close()
+    busy = false
+    if (queued) { queued = false; render() }
+  }
+  async function loadWeather() {
+    const id = ++revision
+    status.textContent = 'Loading bridge weather…'
+    const result = await conditions()
+    if (revision !== id) return
+    if (!result) {
+      status.textContent = 'Weather unavailable. Keeping previous settings.'
+      return
+    }
+    forecast = result.data
+    for (const [key,value] of Object.entries(forecast)) {
+      if (form.elements[key]) form.elements[key].value = key==='visibility' ? value/1000 : value
+    }
+    form.elements.time.value = new Date().toISOString().slice(0,16)
+    status.textContent = 'Current bridge weather.'
+    render()
+  }
+  form.oninput = () => {
+    revision++
+    forecast = null
+    status.textContent = 'Manual weather.'
+    render()
+  }
+  document.querySelector('.weather').onclick = loadWeather
+  form.querySelector('button').onclick = () => {
+    form.elements.time.value = new Date().toISOString().slice(0,16)
+    render()
+  }
+  if (comparison==='harbour') {
+    form.elements.time.value = new Date().toISOString().slice(0,16)
+    loadWeather()
+  }
+  render()
+</script>

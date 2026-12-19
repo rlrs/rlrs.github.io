@@ -1,10 +1,14 @@
 {% extends 'base.html' %}
 
+{% set panorama = site.sky and site.sky.mode == 'panorama' %}
+{% set dither = site.sky and not panorama %}
+
 {% macro post_list(items, upcoming=[]) %}
 <ul class='list'>
   {% for u in upcoming %}
   <li>
-    <span class='row'>
+    <span class='row{{ ' has-plate' if dither }}'>
+      {% if dither %}<span class='plate' data-seed='{{ u.title }}' data-developing aria-hidden='true'></span>{% endif %}
       <span class='title'>{{ u.title | no_orphan }}</span>
       <span class='soon'>Soon</span>
     </span>
@@ -14,7 +18,8 @@
   {% for p in items %}
   <li>
     <a href='{{ p.url }}'>
-      <span class='row'>
+      <span class='row{{ ' has-plate' if dither }}'>
+        {% if dither %}<span class='plate' data-seed='{{ p.meta.title }}' aria-hidden='true'></span>{% endif %}
         <span class='title'>{{ p.meta.title | no_orphan }}</span>
         <time datetime='{{ p.date }}'>{{ p.date.strftime('%b %Y') }}</time>
       </span>
@@ -25,7 +30,25 @@
 </ul>
 {% endmacro %}
 
+{% block hero %}
+{% if panorama %}
+<figure class="sound">
+  <div class="sound-view" role="img" aria-label="Simulated view across Øresund from Malmö toward Denmark">
+    <img src="/static/img/sound-poster.webp" alt="" fetchpriority="high">
+    <canvas hidden></canvas>
+  </div>
+  <button class="pause-sound" type="button" aria-label="Pause animation" hidden></button>
+</figure>
+{% endif %}
+{% endblock %}
+
 {% block content %}
+{% if dither %}
+<script>document.documentElement.classList.add('js')</script>
+<figure class='sky' role='img' aria-label='The sky over the Øresund right now, drawn in dots'{% if site.sky.slider %} data-slider{% endif %}>
+  <div class='sky-view'></div>
+</figure>
+{% endif %}
 <div class='index'>
   <section>
     <h2 class='section-label'>Writing</h2>
@@ -48,4 +71,6 @@
   </section>
   {% endif %}
 </div>
+{% if panorama %}<script type="module" src="/static/sound.js"></script>
+{% elif dither %}<script src="/static/sky.js" defer></script>{% endif %}
 {% endblock %}

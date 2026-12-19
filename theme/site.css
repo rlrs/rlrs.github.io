@@ -154,6 +154,81 @@ main { flex: 1; }
 .projects .list li + li { margin-top: .95rem; }
 .projects .title { font-size: 1.02rem; }
 
+/* Keep the full-width panorama shallow, with room above the pylons. */
+.sound { position: relative; }
+.sound-view {
+  --sound-align: .4;
+  position: relative;
+  width: 100%;
+  height: clamp(9rem, 18vw, max(16vw, 18rem));
+  background: var(--surface);
+}
+.sound-view > * { position: absolute; width: 100%; height: 100%; object-fit: cover; object-position: 50% calc(100% * var(--sound-align)); }
+.dark .sound-view > img { filter: brightness(.55) saturate(.8); }
+.sound-view > canvas { opacity: 0; transition: opacity .35s ease; }
+.sound-view.ready > canvas { opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .sound-view > canvas { transition: none; }
+}
+.pause-sound {
+  position: absolute;
+  right: .75rem;
+  bottom: .75rem;
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 40%);
+  color: white;
+  opacity: .25;
+  transition: opacity .2s, background .15s;
+}
+.pause-sound::before {
+  content: "";
+  width: .55rem;
+  height: .68rem;
+  border-inline: 2.5px solid;
+}
+.pause-sound.paused::before {
+  width: 0;
+  height: 0;
+  margin-left: .12rem;
+  border: .36rem solid transparent;
+  border-right: 0;
+  border-left: .58rem solid;
+}
+.sound:hover .pause-sound, .pause-sound:focus-visible { opacity: .85; }
+.pause-sound:hover, .pause-sound:focus-visible { opacity: 1; background: rgb(0 0 0 / 70%); }
+.pause-sound:focus-visible { outline: 2px solid white; outline-offset: 2px; }
+@media (hover: none) {
+  .pause-sound { opacity: .55; }
+}
+
+/* ---- the sky view and the post figures (static/sky.js; only shown when JavaScript runs) ---- */
+.sky, .plate { display: none; }
+.js .sky { display: block; margin: 3rem 0 0; }
+.js .sky + .index { margin-top: 2rem; }
+.sky-view { height: 190px; }
+.sky-view canvas, .plate canvas { display: block; }
+.js .plate { display: block; width: 56px; height: 56px; }
+.js .list .has-plate { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; align-items: center; gap: .9rem; }
+
+/* time-of-day slider (config.yml: sky: slider: true): a hairline timeline under the view */
+.sky-time { position: relative; margin-top: .4rem; }
+.sky-time input { display: block; width: 100%; height: 18px; margin: 0; background: none; cursor: pointer; -webkit-appearance: none; appearance: none; }
+.sky-time input::-webkit-slider-runnable-track { height: 1px; background: var(--line); }
+.sky-time input::-moz-range-track { height: 1px; background: var(--line); }
+.sky-time input::-webkit-slider-thumb { -webkit-appearance: none; width: 11px; height: 11px; margin-top: -5px; border-radius: 50%; background: var(--ink); border: 2px solid var(--paper); box-shadow: 0 0 0 1px var(--ink); }
+.sky-time input::-moz-range-thumb { width: 9px; height: 9px; border-radius: 50%; background: var(--ink); border: 2px solid var(--paper); box-shadow: 0 0 0 1px var(--ink); }
+.sky-time input:focus-visible { outline: none; }
+.sky-time input:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 1px var(--ink), 0 0 0 4px var(--accent-soft); }
+.sky-nowmark { position: absolute; top: 5px; width: 1px; height: 8px; background: var(--muted); pointer-events: none; }
+.sky-ticks { display: flex; justify-content: space-between; padding: 0 2px; font-size: .68rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.sky-foot { display: flex; justify-content: flex-end; min-height: 1.2em; margin-top: .35rem; font-size: .78rem; }
+.sky-back { color: var(--muted); }
+.sky-back:hover { color: var(--ink); }
+
 /* ---- page titles ---- */
 .page-title {
   margin-top: .75rem;
